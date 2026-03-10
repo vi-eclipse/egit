@@ -37,7 +37,8 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.osgi.util.NLS;
 
 class GenerateHistoryJob extends Job {
-	private static final int BATCH_SIZE = 15;
+	private static final int BATCH_SIZE = Integer
+			.getInteger("GenerateHistoryJob.BatchSize", 15).intValue(); //$NON-NLS-1$
 
 	private final Object lock = new Object();
 
