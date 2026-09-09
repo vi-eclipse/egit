@@ -129,6 +129,15 @@ public class IndexDiffCacheEntry {
 	private static Semaphore parallelism = new Semaphore(2);
 
 	/**
+	 * Delay, in milliseconds, before a reload job that failed to acquire a
+	 * {@link #parallelism} permit retries. The job gives up the worker
+	 * thread it was given by the job manager and reschedules itself instead
+	 * of blocking on the semaphore, so that at most two reload jobs ever
+	 * occupy a thread from the shared job pool at the same time.
+	 */
+	private static final long RELOAD_RETRY_DELAY_MILLIS = 200;
+
+	/**
 	 * @param repository
 	 * @param listener
 	 *            can be null
@@ -385,12 +394,26 @@ public class IndexDiffCacheEntry {
 
 			@Override
 			protected IStatus reload(IProgressMonitor monitor) {
+				if (monitor.isCanceled()) {
+					return Status.CANCEL_STATUS;
+				}
+				if (!parallelism.tryAcquire()) {
+					// Two other reloads are already in progress. Don't
+					// block this worker thread waiting for a permit: that
+					// would keep it occupied (and unavailable to the
+					// shared job pool) without doing any real work. Give
+					// the thread back right away and try again shortly;
+					// this job stays "pending" (see isPending()) until it
+					// actually gets to run.
+					schedule(RELOAD_RETRY_DELAY_MILLIS);
+					return Status.CANCEL_STATUS;
+				}
+				markStarted();
 				lock.lock();
 				try {
 					if (monitor.isCanceled()) {
 						return Status.CANCEL_STATUS;
 					}
-					parallelism.acquire();
 					long startTime = System.currentTimeMillis();
 					Repository repository = getRepository();
 					if (repository == null) {
@@ -421,8 +444,6 @@ public class IndexDiffCacheEntry {
 								GitTraceLocation.INDEXDIFFCACHE.getLocation(),
 								"Calculating IndexDiff failed", e); //$NON-NLS-1$
 					return Status.OK_STATUS;
-				} catch (InterruptedException e) {
-					return Status.CANCEL_STATUS;
 				} finally {
 					lock.unlock();
 					parallelism.release();
@@ -772,11 +793,22 @@ public class IndexDiffCacheEntry {
 
 		@Override
 		protected IStatus run(IProgressMonitor monitor) {
-			started = true;
 			return reload(monitor);
 		}
 
 		protected abstract IStatus reload(IProgressMonitor monitor);
+
+		/**
+		 * Marks this job as having started doing actual reload work, i.e.,
+		 * it has acquired a permit and is no longer merely waiting (and
+		 * retrying) for one. Subclasses must call this once real work
+		 * begins, so that {@link #isPending()} correctly still reports
+		 * {@code true} for a job that ran but only rescheduled itself
+		 * without doing any work.
+		 */
+		protected void markStarted() {
+			started = true;
+		}
 
 		protected boolean isPending() {
 			return !started;
